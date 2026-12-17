@@ -1,0 +1,96 @@
+listen: "127.0.0.1:18082"
+allow_public_listen: false
+# Exact hosts allowed to serve /admin and /admin/* in addition to localhost and
+# loopback IPs. Required for a public bind or reverse-proxy hostname; ports are
+# optional and X-Forwarded-Host is never trusted.
+admin_trusted_hosts: []
+data_dir: "./data"
+api_key: ""
+admin_key: ""
+upstream:
+  base_url: "https://cli-chat-proxy.grok.com/v1"
+  client_version: "0.2.93"
+  client_identifier: "grok-pager"
+  user_agent: "grok-pager/0.2.93 grok-shell/0.2.93 (linux; x86_64)"
+  token_auth: "xai-grok-cli"
+oauth:
+  issuer: "https://auth.x.ai"
+  client_id: "b1a00492-073a-47ea-816f-4c329264a828"
+  scope: "openid profile email offline_access grok-cli:access api:access"
+  callback_addr: "127.0.0.1:56122"
+chat_backend: "responses"
+anthropic:
+  enabled: true
+  model_aliases:
+    claude-sonnet-4: grok-4.5
+    claude-sonnet-4-0: grok-4.5
+    claude-sonnet-4-6: grok-4.5
+    claude-sonnet-5: grok-4.5
+    claude-opus-4: grok-4.5
+    claude-opus-4-6: grok-4.5
+    claude-opus-4-7: grok-4.5
+    claude-opus-4-8: grok-4.5
+    claude-haiku-4: grok-composer-2.5-fast
+    claude-haiku-4-5: grok-composer-2.5-fast
+    sonnet: grok-4.5
+    opus: grok-4.5
+    haiku: grok-composer-2.5-fast
+  passthrough_prefixes: ["grok-"]
+  # Unknown beta extensions are dropped; recognized thinking/effort is mapped.
+  strip_unknown_betas: true
+  count_tokens: false
+lb:
+  strategy: "priority_rr"
+  sticky_ttl_sec: 3600
+  refresh_skew_sec: 180
+  cooldown:
+    base_sec: 300
+    max_sec: 3600
+# 默认出站路由。Admin 运行时设置会覆盖这里的值。
+# mode: environment | direct | url
+proxy:
+  mode: environment
+  url: ""
+# 可选的 SSO -> OIDC 转换服务。未启用时 JSON 凭证导入仍可使用。
+sso_converter:
+  enabled: false
+  endpoint: "http://sso-import:18090"
+  api_key: ""
+  # 明文 HTTP 仅用于 loopback 或受信任的容器私网地址。
+  allow_insecure_http: true
+  # 单次 sidecar 请求范围为 1-300 秒。
+  timeout_sec: 300
+  # 不得超过 sidecar 的 100 条硬上限。
+  max_batch: 50
+# 自动巡检默认关闭；401 会刷新并复查，429/网络错误不会隔离。
+inspection:
+  enabled: false
+  interval_sec: 3600
+  initial_delay_sec: 30
+  timeout_sec: 30
+  concurrency: 2
+  confirm_unauthorized: 2
+  # 0 表示永不自动物理删除隔离凭证。
+  purge_after_sec: 0
+  mass_failure_minimum: 3
+  mass_failure_ratio: 0.5
+  skip_recent_success_sec: 900
+  # 每轮最多处理固定数量，避免大量同时过期凭证造成文件存储写放大；跨轮轮转。
+  max_credentials_per_run: 100
+# 批量导入任务边界。
+import:
+  max_files: 100
+  max_file_bytes: 4194304
+  max_total_bytes: 16777216
+  max_entries: 1000
+  max_queued_jobs: 32
+  max_queued_bytes: 67108864
+  max_retained_jobs: 128
+  max_retained_bytes: 67108864
+  job_ttl_min: 30
+limits:
+  max_body_bytes: 20971520
+  request_timeout_sec: 600
+  max_concurrent: 64
+logging:
+  level: info

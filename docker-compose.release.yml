@@ -1,0 +1,46 @@
+services:
+  grokbuild-proxy:
+    image: "ghcr.io/jasper-zone/grokbuild-desktop-mac:${GROKBUILD_CONTAINER_TAG:?set GROKBUILD_CONTAINER_TAG to an exact release version}"
+    container_name: grokbuild-proxy
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18082:18082"
+    volumes:
+      - grokbuild-data:/app/data
+      - ./config.yaml:/app/config.yaml:ro
+    environment:
+      LISTEN: "0.0.0.0:18082"
+      ALLOW_PUBLIC_LISTEN: "true"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:18082/healthz"]
+    networks:
+      - app
+      - sso-internal
+
+  sso-import:
+    profiles: ["sso-import"]
+    image: "ghcr.io/jasper-zone/grokbuild-desktop-mac-sso-import:${GROKBUILD_CONTAINER_TAG:?set GROKBUILD_CONTAINER_TAG to an exact release version}"
+    restart: unless-stopped
+    environment:
+      SSO_CONVERTER_API_TOKEN: "${SSO_CONVERTER_API_TOKEN:-}"
+      SSO_CONVERTER_HOST: "0.0.0.0"
+      SSO_CONVERTER_PORT: "18090"
+      SSO_CONVERTER_MAX_ITEMS: "${SSO_CONVERTER_MAX_ITEMS:-50}"
+      SSO_CONVERTER_MAX_INFLIGHT_REQUESTS: "${SSO_CONVERTER_MAX_INFLIGHT_REQUESTS:-4}"
+      SSO_CONVERTER_PROXY: "${SSO_CONVERTER_PROXY:-}"
+    expose:
+      - "18090"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18090/healthz', timeout=2).read()"]
+    networks:
+      - sso-internal
+      - sso-egress
+
+volumes:
+  grokbuild-data:
+
+networks:
+  app:
+  sso-internal:
+    internal: true
+  sso-egress:

@@ -1,0 +1,951 @@
+// Package proxy provides the multi-credential upstream executor used by OpenAI/Anthropic handlers.
+package proxy
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jasper-zone/grokbuild-desktop-mac/internal/auth"
+	"github.com/jasper-zone/grokbuild-desktop-mac/internal/lb"
+	"github.com/jasper-zone/grokbuild-desktop-mac/internal/storage"
+	"github.com/jasper-zone/grokbuild-desktop-mac/internal/upstream"
+)
+
+// DefaultMaxAttempts is the max number of credential picks for a single Post.
+const DefaultMaxAttempts = 3
+
+// ErrUpgradeRequired is returned when upstream responds 426 (protocol upgrade required).
+var ErrUpgradeRequired = errors.New("proxy: upstream requires protocol upgrade (426)")
+
+// Store is the subset of storage used by the executor.
+type Store interface {
+	ListCredentials() ([]storage.Credential, error)
+	GetCredential(id string) (storage.Credential, error)
+	UpdateCredential(c storage.Credential) (storage.Credential, error)
+	// PatchCredential applies a mutation under a single store lock (preferred for concurrent updates).
+	PatchCredential(id string, mutate func(*storage.Credential) error) (storage.Credential, error)
+}
+
+// Selector is the subset of lb.Selector used by the executor.
+type Selector interface {
+	Pick(creds []storage.Credential, stickyKey string, now time.Time) (storage.Credential, error)
+	MarkSuccess(credID, stickyKey string, now time.Time)
+	MarkFailure(credID string, status int, retryAfter time.Duration, now time.Time)
+}
+
+// Upstream is the subset of upstream.Client used by the executor.
+type Upstream interface {
+	PostResponses(ctx context.Context, body any, opts upstream.PostResponsesOptions) (*http.Response, error)
+	ListModels(ctx context.Context, accessToken string) (*upstream.ModelList, error)
+	GetBilling(ctx context.Context, accessToken string) (*upstream.MonthlyBilling, error)
+	GetBillingSnapshot(ctx context.Context, accessToken string) (*upstream.BillingSnapshot, error)
+}
+
+// TokenRefresher is the subset of auth.Refresher used by the executor.
+type TokenRefresher interface {
+	EnsureAccess(ctx context.Context, key string, current auth.TokenSet, load auth.TokenLoadFunc, persist auth.TokenPersistFunc) (auth.TokenSet, error)
+	ForceRefresh(ctx context.Context, key string, current auth.TokenSet, load auth.TokenLoadFunc, persist auth.TokenPersistFunc) (auth.TokenSet, error)
+}
+
+type UpstreamResolver func(credential storage.Credential) (Upstream, error)
+
+// Executor selects credentials, refreshes tokens, and posts to upstream /v1/responses.
+type Executor struct {
+	Store    Store
+	Selector Selector
+	Upstream Upstream
+	// UpstreamFor overrides Upstream with a credential-routed client.
+	UpstreamFor UpstreamResolver
+	Refresher   TokenRefresher
+	// MaxAttempts caps credential failover. Zero uses DefaultMaxAttempts.
+	MaxAttempts int
+	// Now is optional clock injection for tests.
+	Now func() time.Time
+	// Logger receives credential-selection outcomes without request bodies/tokens.
+	Logger *slog.Logger
+	// RequestID extracts a correlation ID from ctx.
+	RequestID func(context.Context) string
+	// RouteRevision returns a monotonic runtime-route revision. It lets a 401
+	// retry detect a global proxy change and restart instead of sending a newly
+	// refreshed access token through a transport resolved under old settings.
+	RouteRevision func() uint64
+
+	usageMu  sync.Mutex
+	lastUsed map[string]time.Time
+}
+
+// Post implements openai.PostResponsesFunc / anthropic.PostResponsesFunc.
+//
+// It may switch credentials on 401/429/5xx only before the response is returned
+// to the caller (body not yet delivered). After a successful 2xx, MarkSuccess is
+// recorded. 426 is never failed-over; the original response is returned.
+func (e *Executor) Post(ctx context.Context, model, convID string, body []byte, stream bool) (*http.Response, error) {
+	if e == nil {
+		return nil, fmt.Errorf("proxy: nil executor")
+	}
+	if e.Store == nil || e.Selector == nil || (e.Upstream == nil && e.UpstreamFor == nil) {
+		return nil, fmt.Errorf("proxy: executor not configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	maxAttempts := e.MaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = DefaultMaxAttempts
+	}
+
+	tried := make(map[string]struct{})
+	var lastErr error
+	var lastResp *http.Response
+	idempotencyKey := newIdempotencyKey()
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		creds, err := e.Store.ListCredentials()
+		if err != nil {
+			return nil, fmt.Errorf("proxy: list credentials: %w", err)
+		}
+		// Exclude already-tried credentials from this request.
+		filtered := make([]storage.Credential, 0, len(creds))
+		for _, c := range creds {
+			if _, ok := tried[c.ID]; ok {
+				continue
+			}
+			filtered = append(filtered, c)
+		}
+
+		now := e.now()
+		cred, err := e.Selector.Pick(filtered, convID, now)
+		if err != nil {
+			if lastResp != nil {
+				return lastResp, nil
+			}
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, err
+		}
+		tried[cred.ID] = struct{}{}
+		e.log(ctx, slog.LevelDebug, "credential_selected",
+			"credential_id", cred.ID,
+			"attempt", attempt+1,
+		)
+
+		tokens, err := e.EnsureToken(ctx, cred)
+		if err != nil {
+			lastErr = err
+			e.log(ctx, slog.LevelWarn, "credential_token_failed",
+				"credential_id", cred.ID,
+				"attempt", attempt+1,
+				"error", err,
+			)
+			// Invalidation means a concurrent admin/import mutation retired this
+			// caller's view. Retry selection without penalizing the credential; the
+			// successful rotation, if any, has already been CAS-persisted.
+			if errors.Is(err, auth.ErrRefreshInvalidated) {
+				delete(tried, cred.ID)
+				continue
+			}
+			// Only cool down if store still has the same (failed) refresh material;
+			// a concurrent refresh may already have rotated tokens successfully.
+			if latest, gerr := e.Store.GetCredential(cred.ID); gerr == nil {
+				if strings.TrimSpace(latest.RefreshToken) != "" &&
+					strings.TrimSpace(latest.RefreshToken) != strings.TrimSpace(cred.RefreshToken) {
+					delete(tried, cred.ID)
+					continue
+				}
+			}
+			e.Selector.MarkFailure(cred.ID, http.StatusUnauthorized, 0, e.now())
+			continue
+		}
+		// Bind the request to one durable token/revision snapshot. If an import or
+		// admin mutation won after EnsureToken returned, restart without sending
+		// the superseded in-memory token.
+		latest, gerr := e.Store.GetCredential(cred.ID)
+		if gerr != nil {
+			lastErr = gerr
+			continue
+		}
+		if !latest.Enabled || latest.ManualDisabled || !tokenMatchesCredential(tokens, latest) {
+			lastErr = auth.ErrRefreshInvalidated
+			if latest.Enabled && !latest.ManualDisabled {
+				delete(tried, cred.ID)
+			}
+			continue
+		}
+		cred = latest
+		routeRevisionBeforeResolve := e.routeRevision()
+		selectedUpstream, err := e.upstreamFor(cred)
+		if err != nil {
+			lastErr = err
+			e.Selector.MarkFailure(cred.ID, 0, 0, e.now())
+			continue
+		}
+		selectedRouteRevision := e.routeRevision()
+		verifiedCredential, verr := e.Store.GetCredential(cred.ID)
+		if verr != nil || selectedRouteRevision != routeRevisionBeforeResolve ||
+			e.routeRevision() != selectedRouteRevision ||
+			verifiedCredential.Revision != cred.Revision || !verifiedCredential.Enabled ||
+			verifiedCredential.ManualDisabled || !tokenMatchesCredential(tokens, verifiedCredential) {
+			lastErr = auth.ErrRefreshInvalidated
+			if verr == nil && verifiedCredential.Enabled && !verifiedCredential.ManualDisabled {
+				delete(tried, cred.ID)
+			}
+			continue
+		}
+		cred = verifiedCredential
+		resp, err := selectedUpstream.PostResponses(ctx, body, upstream.PostResponsesOptions{
+			AccessToken:  verifiedCredential.AccessToken,
+			Model:        model,
+			ConvID:       convID,
+			Stream:       stream,
+			ExtraHeaders: idempotencyHeaders(idempotencyKey),
+		})
+		if err != nil {
+			lastErr = err
+			e.log(ctx, slog.LevelWarn, "upstream_request_failed",
+				"credential_id", cred.ID,
+				"attempt", attempt+1,
+				"error", err,
+			)
+			e.Selector.MarkFailure(cred.ID, 0, 0, e.now())
+			continue
+		}
+
+		// 426: do not failover; return original response (or typed error if nil).
+		if resp.StatusCode == http.StatusUpgradeRequired {
+			return resp, nil
+		}
+
+		// Success path.
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			e.log(ctx, slog.LevelDebug, "upstream_request_succeeded",
+				"credential_id", cred.ID,
+				"attempt", attempt+1,
+				"upstream_status", resp.StatusCode,
+			)
+			e.Selector.MarkSuccess(cred.ID, convID, e.now())
+			_ = e.touchLastUsed(cred)
+			return resp, nil
+		}
+
+		// 401: force refresh once on the same credential, then retry once.
+		if resp.StatusCode == http.StatusUnauthorized {
+			unauthorizedResp := bufferErrorResponse(resp)
+			latest, gerr := e.Store.GetCredential(cred.ID)
+			if gerr != nil {
+				lastErr = gerr
+				lastResp = unauthorizedResp
+				continue
+			}
+			// A completed disable/quarantine or credential/global route mutation
+			// retires the original 401 attempt. Restart selection without issuing a
+			// fresh OAuth grant under a state the operator has already replaced.
+			if !latest.Enabled || latest.ManualDisabled || latest.Revision != cred.Revision ||
+				e.routeRevision() != selectedRouteRevision {
+				lastErr = auth.ErrRefreshInvalidated
+				lastResp = unauthorizedResp
+				if latest.Enabled && !latest.ManualDisabled {
+					delete(tried, cred.ID)
+				}
+				continue
+			}
+			refreshed, rerr := e.forceRefresh(ctx, latest)
+			if rerr != nil {
+				lastErr = rerr
+				lastResp = unauthorizedResp
+				if errors.Is(rerr, auth.ErrRefreshInvalidated) {
+					delete(tried, cred.ID)
+					continue
+				}
+				e.Selector.MarkFailure(cred.ID, http.StatusUnauthorized, 0, e.now())
+				continue
+			}
+			// Refresh persistence increments the credential revision. Reload both
+			// credential and route before retrying, then perform one last revision
+			// check to close the refresh-to-request transition window.
+			retryCredential, gerr := e.Store.GetCredential(cred.ID)
+			if gerr != nil || !retryCredential.Enabled || retryCredential.ManualDisabled ||
+				!tokenMatchesCredential(refreshed, retryCredential) {
+				lastErr = auth.ErrRefreshInvalidated
+				lastResp = unauthorizedResp
+				if gerr == nil && retryCredential.Enabled && !retryCredential.ManualDisabled {
+					delete(tried, cred.ID)
+				}
+				continue
+			}
+			retryRouteRevision := e.routeRevision()
+			retryUpstream, uerr := e.upstreamFor(retryCredential)
+			if uerr != nil {
+				lastErr = uerr
+				lastResp = unauthorizedResp
+				continue
+			}
+			verifiedCredential, verr := e.Store.GetCredential(cred.ID)
+			if verr != nil || verifiedCredential.Revision != retryCredential.Revision ||
+				!verifiedCredential.Enabled || verifiedCredential.ManualDisabled ||
+				e.routeRevision() != retryRouteRevision ||
+				!tokenMatchesCredential(refreshed, verifiedCredential) {
+				lastErr = auth.ErrRefreshInvalidated
+				lastResp = unauthorizedResp
+				if verr == nil && verifiedCredential.Enabled && !verifiedCredential.ManualDisabled {
+					delete(tried, cred.ID)
+				}
+				continue
+			}
+			retry, rerr := retryUpstream.PostResponses(ctx, body, upstream.PostResponsesOptions{
+				AccessToken:  verifiedCredential.AccessToken,
+				Model:        model,
+				ConvID:       convID,
+				Stream:       stream,
+				ExtraHeaders: idempotencyHeaders(idempotencyKey),
+			})
+			if rerr != nil {
+				lastErr = rerr
+				e.Selector.MarkFailure(cred.ID, http.StatusUnauthorized, 0, e.now())
+				continue
+			}
+			if retry.StatusCode >= 200 && retry.StatusCode < 300 {
+				e.Selector.MarkSuccess(cred.ID, convID, e.now())
+				_ = e.touchLastUsed(cred)
+				return retry, nil
+			}
+			if retry.StatusCode == http.StatusUpgradeRequired {
+				return retry, nil
+			}
+			// Still failing after refresh → mark and switch credentials.
+			ra := parseRetryAfterAt(retry.Header.Get("Retry-After"), e.now())
+			status := retry.StatusCode
+			lastResp = bufferErrorResponse(retry)
+			e.Selector.MarkFailure(cred.ID, status, ra, e.now())
+			e.log(ctx, slog.LevelWarn, "upstream_retryable_status",
+				"credential_id", cred.ID,
+				"attempt", attempt+1,
+				"upstream_status", status,
+				"retry_after_ms", ra.Milliseconds(),
+			)
+			lastErr = fmt.Errorf("proxy: upstream status %d after refresh", status)
+			continue
+		}
+
+		// Retryable statuses before body delivery: 429 / 5xx / 403.
+		if isRetryableStatus(resp.StatusCode) {
+			ra := parseRetryAfterAt(resp.Header.Get("Retry-After"), e.now())
+			status := resp.StatusCode
+			lastResp = bufferErrorResponse(resp)
+			e.Selector.MarkFailure(cred.ID, status, ra, e.now())
+			e.log(ctx, slog.LevelWarn, "upstream_retryable_status",
+				"credential_id", cred.ID,
+				"attempt", attempt+1,
+				"upstream_status", status,
+				"retry_after_ms", ra.Milliseconds(),
+			)
+			lastErr = fmt.Errorf("proxy: upstream status %d", status)
+			continue
+		}
+
+		// Non-retryable error: return as-is for the handler to map.
+		return resp, nil
+	}
+
+	if lastResp != nil {
+		return lastResp, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, lb.ErrNoCredential
+}
+
+// EnsureToken ensures a non-expired access token for the given credential,
+// persisting rotated tokens via Store.UpdateCredential.
+func (e *Executor) EnsureToken(ctx context.Context, cred storage.Credential) (auth.TokenSet, error) {
+	if e == nil || e.Refresher == nil {
+		// No refresher: return stored tokens as-is.
+		return auth.TokenSet{
+			AccessToken:  cred.AccessToken,
+			RefreshToken: cred.RefreshToken,
+			ExpiresAt:    cred.ExpiresAt,
+			TokenType:    "Bearer",
+		}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	current := auth.TokenSet{
+		AccessToken:  cred.AccessToken,
+		RefreshToken: cred.RefreshToken,
+		ExpiresAt:    cred.ExpiresAt,
+		TokenType:    "Bearer",
+	}
+	return e.Refresher.EnsureAccess(ctx, cred.ID, current, e.loadFunc(cred.ID), e.persistFunc(cred.ID))
+}
+
+// EnsureTokenByID loads a credential and ensures a valid access token.
+func (e *Executor) EnsureTokenByID(ctx context.Context, credID string) (auth.TokenSet, storage.Credential, error) {
+	if e == nil || e.Store == nil {
+		return auth.TokenSet{}, storage.Credential{}, fmt.Errorf("proxy: executor not configured")
+	}
+	cred, err := e.Store.GetCredential(credID)
+	if err != nil {
+		return auth.TokenSet{}, storage.Credential{}, err
+	}
+	ts, err := e.EnsureToken(ctx, cred)
+	if err != nil {
+		return auth.TokenSet{}, cred, err
+	}
+	if latest, gerr := e.Store.GetCredential(credID); gerr == nil {
+		cred = latest
+	}
+	return ts, cred, nil
+}
+
+// ForceRefreshToken forces an OAuth refresh for admin use.
+func (e *Executor) ForceRefreshToken(ctx context.Context, credID string) (auth.TokenSet, storage.Credential, error) {
+	if e == nil || e.Store == nil {
+		return auth.TokenSet{}, storage.Credential{}, fmt.Errorf("proxy: executor not configured")
+	}
+	cred, err := e.Store.GetCredential(credID)
+	if err != nil {
+		return auth.TokenSet{}, storage.Credential{}, err
+	}
+	ts, err := e.forceRefresh(ctx, cred)
+	if err != nil {
+		return auth.TokenSet{}, cred, err
+	}
+	if latest, gerr := e.Store.GetCredential(credID); gerr == nil {
+		cred = latest
+	}
+	return ts, cred, nil
+}
+
+// RefreshCredential forces an OAuth refresh for the inspection runner.
+// Unlike ForceRefreshToken, it exposes only the token set required by the
+// inspection.Prober contract.
+func (e *Executor) RefreshCredential(ctx context.Context, credID string) (auth.TokenSet, error) {
+	ts, _, err := e.ForceRefreshToken(ctx, credID)
+	return ts, err
+}
+
+// RefreshCredentialSnapshot refreshes from an inspection run snapshot and
+// returns the final durable credential revision. The normal healthy path never
+// calls this method; 401 handling pays at most the extra durable reload.
+func (e *Executor) RefreshCredentialSnapshot(ctx context.Context, credential storage.Credential) (auth.TokenSet, storage.Credential, error) {
+	latest, loadErr := e.Store.GetCredential(credential.ID)
+	if loadErr != nil {
+		return auth.TokenSet{}, credential, loadErr
+	}
+	if !inspectionCredentialGuardMatches(credential, latest) {
+		return auth.TokenSet{}, latest, auth.ErrRefreshInvalidated
+	}
+	tokens, err := e.forceRefreshForInspection(ctx, latest)
+	if err != nil {
+		return tokens, latest, err
+	}
+	latest, loadErr = e.Store.GetCredential(credential.ID)
+	if loadErr != nil {
+		return auth.TokenSet{}, credential, loadErr
+	}
+	if !inspectionCredentialUsable(latest) || !tokenMatchesCredential(tokens, latest) {
+		return tokens, latest, auth.ErrRefreshInvalidated
+	}
+	return tokens, latest, nil
+}
+
+// ListModels picks any usable credential, ensures a token, and lists upstream models.
+func (e *Executor) ListModels(ctx context.Context) (*upstream.ModelList, error) {
+	if e == nil || e.Store == nil || e.Selector == nil {
+		return nil, fmt.Errorf("proxy: executor not configured")
+	}
+	maxAttempts := e.MaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = DefaultMaxAttempts
+	}
+	tried := make(map[string]struct{})
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		credentials, err := e.Store.ListCredentials()
+		if err != nil {
+			return nil, err
+		}
+		filtered := make([]storage.Credential, 0, len(credentials))
+		for _, credential := range credentials {
+			if _, seen := tried[credential.ID]; !seen {
+				filtered = append(filtered, credential)
+			}
+		}
+		credential, err := e.Selector.Pick(filtered, "", e.now())
+		if err != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, err
+		}
+		tried[credential.ID] = struct{}{}
+		tokens, durable, err := e.ensureDurableCredential(ctx, credential, true)
+		if err != nil {
+			lastErr = err
+			if errors.Is(err, auth.ErrRefreshInvalidated) {
+				delete(tried, credential.ID)
+				continue
+			}
+			if status := auth.StatusCode(err); shouldMarkDiscoveryFailure(status) {
+				e.Selector.MarkFailure(credential.ID, status, 0, e.now())
+			}
+			continue
+		}
+		client, verified, err := e.resolveVerifiedUpstream(durable, tokens, true)
+		if err != nil {
+			lastErr = err
+			if errors.Is(err, auth.ErrRefreshInvalidated) {
+				delete(tried, credential.ID)
+				continue
+			}
+			continue
+		}
+		models, err := client.ListModels(ctx, verified.AccessToken)
+		if err != nil {
+			lastErr = err
+			if status := upstream.StatusCode(err); shouldMarkDiscoveryFailure(status) {
+				e.Selector.MarkFailure(credential.ID, status, 0, e.now())
+			}
+			continue
+		}
+		e.Selector.MarkSuccess(credential.ID, "", e.now())
+		_ = e.touchLastUsed(verified)
+		return models, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, lb.ErrNoCredential
+}
+
+// GetBillingSnapshot fetches billing for a specific credential id.
+func (e *Executor) GetBillingSnapshot(ctx context.Context, credID string) (*upstream.BillingSnapshot, error) {
+	if e == nil || e.Store == nil {
+		return nil, fmt.Errorf("proxy: executor not configured")
+	}
+	credential, err := e.Store.GetCredential(credID)
+	if err != nil {
+		return nil, err
+	}
+	tokens, durable, err := e.ensureDurableCredential(ctx, credential, false)
+	if err != nil {
+		return nil, err
+	}
+	client, verified, err := e.resolveVerifiedUpstream(durable, tokens, false)
+	if err != nil {
+		return nil, err
+	}
+	return client.GetBillingSnapshot(ctx, verified.AccessToken)
+}
+
+// ProbeCredential validates one credential without selecting or failing over to
+// another account. It returns an HTTP status when the failure is classifiable.
+func (e *Executor) ProbeCredential(ctx context.Context, credID string) (int, error) {
+	tokens, credential, err := e.EnsureTokenByID(ctx, credID)
+	if err != nil {
+		if auth.IsTerminalCredentialError(err) {
+			return http.StatusUnauthorized, err
+		}
+		return auth.StatusCode(err), err
+	}
+	client, err := e.upstreamFor(credential)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := client.ListModels(ctx, tokens.AccessToken); err != nil {
+		return upstream.StatusCode(err), err
+	}
+	return http.StatusOK, nil
+}
+
+// ProbeCredentialSnapshot rebases a run snapshot onto durable state before
+// network use, then verifies it again around route resolution. Runner bounds
+// each run so these safety reads cannot amplify without limit.
+func (e *Executor) ProbeCredentialSnapshot(ctx context.Context, credential storage.Credential) (int, storage.Credential, error) {
+	latest, loadErr := e.Store.GetCredential(credential.ID)
+	if loadErr != nil {
+		return 0, credential, loadErr
+	}
+	if !inspectionCredentialUsable(latest) {
+		return 0, latest, auth.ErrRefreshInvalidated
+	}
+	tokens, err := e.ensureTokenForInspection(ctx, latest)
+	if err != nil {
+		if auth.IsTerminalCredentialError(err) {
+			return http.StatusUnauthorized, latest, err
+		}
+		return auth.StatusCode(err), latest, err
+	}
+	latest, loadErr = e.Store.GetCredential(credential.ID)
+	if loadErr != nil {
+		return 0, credential, loadErr
+	}
+	if !inspectionCredentialUsable(latest) || !tokenMatchesCredential(tokens, latest) {
+		return 0, latest, auth.ErrRefreshInvalidated
+	}
+	routeRevisionBeforeResolve := e.routeRevision()
+	client, err := e.upstreamFor(latest)
+	if err != nil {
+		return 0, latest, err
+	}
+	routeRevisionAfterResolve := e.routeRevision()
+	verified, verifyErr := e.Store.GetCredential(credential.ID)
+	if verifyErr != nil || routeRevisionBeforeResolve != routeRevisionAfterResolve ||
+		e.routeRevision() != routeRevisionAfterResolve || verified.Revision != latest.Revision ||
+		!inspectionCredentialUsable(verified) || !tokenMatchesCredential(tokens, verified) {
+		return 0, verified, auth.ErrRefreshInvalidated
+	}
+	if _, err := client.ListModels(ctx, verified.AccessToken); err != nil {
+		return upstream.StatusCode(err), verified, err
+	}
+	return http.StatusOK, verified, nil
+}
+
+func (e *Executor) ensureDurableCredential(ctx context.Context, credential storage.Credential, requireEnabled bool) (auth.TokenSet, storage.Credential, error) {
+	tokens, err := e.EnsureToken(ctx, credential)
+	if err != nil {
+		return auth.TokenSet{}, credential, err
+	}
+	latest, err := e.Store.GetCredential(credential.ID)
+	if err != nil {
+		return auth.TokenSet{}, credential, err
+	}
+	if (requireEnabled && (!latest.Enabled || latest.ManualDisabled)) ||
+		!tokenMatchesCredential(tokens, latest) {
+		return tokens, latest, auth.ErrRefreshInvalidated
+	}
+	return tokens, latest, nil
+}
+
+func (e *Executor) resolveVerifiedUpstream(credential storage.Credential, tokens auth.TokenSet, requireEnabled bool) (Upstream, storage.Credential, error) {
+	routeRevisionBeforeResolve := e.routeRevision()
+	client, err := e.upstreamFor(credential)
+	if err != nil {
+		return nil, credential, err
+	}
+	routeRevisionAfterResolve := e.routeRevision()
+	verified, err := e.Store.GetCredential(credential.ID)
+	if err != nil {
+		return nil, credential, err
+	}
+	if routeRevisionBeforeResolve != routeRevisionAfterResolve ||
+		e.routeRevision() != routeRevisionAfterResolve ||
+		verified.Revision != credential.Revision ||
+		(requireEnabled && (!verified.Enabled || verified.ManualDisabled)) ||
+		!tokenMatchesCredential(tokens, verified) {
+		return nil, verified, auth.ErrRefreshInvalidated
+	}
+	return client, verified, nil
+}
+
+func (e *Executor) forceRefresh(ctx context.Context, cred storage.Credential) (auth.TokenSet, error) {
+	if e.Refresher == nil {
+		return auth.TokenSet{}, fmt.Errorf("proxy: refresher not configured")
+	}
+	current := auth.TokenSet{
+		AccessToken:  cred.AccessToken,
+		RefreshToken: cred.RefreshToken,
+		ExpiresAt:    cred.ExpiresAt,
+		TokenType:    "Bearer",
+	}
+	return e.Refresher.ForceRefresh(ctx, cred.ID, current, e.loadFunc(cred.ID), e.persistFunc(cred.ID))
+}
+
+func (e *Executor) ensureTokenForInspection(ctx context.Context, credential storage.Credential) (auth.TokenSet, error) {
+	if e.Refresher == nil {
+		return auth.TokenSet{
+			AccessToken: credential.AccessToken, RefreshToken: credential.RefreshToken,
+			ExpiresAt: credential.ExpiresAt, TokenType: "Bearer",
+		}, nil
+	}
+	current := auth.TokenSet{
+		AccessToken: credential.AccessToken, RefreshToken: credential.RefreshToken,
+		ExpiresAt: credential.ExpiresAt, TokenType: "Bearer",
+	}
+	routeRevision := e.routeRevision()
+	return e.Refresher.EnsureAccess(
+		ctx, credential.ID, current,
+		e.inspectionLoadFunc(credential, routeRevision), e.persistFunc(credential.ID),
+	)
+}
+
+func (e *Executor) forceRefreshForInspection(ctx context.Context, credential storage.Credential) (auth.TokenSet, error) {
+	if e.Refresher == nil {
+		return auth.TokenSet{}, fmt.Errorf("proxy: refresher not configured")
+	}
+	current := auth.TokenSet{
+		AccessToken: credential.AccessToken, RefreshToken: credential.RefreshToken,
+		ExpiresAt: credential.ExpiresAt, TokenType: "Bearer",
+	}
+	routeRevision := e.routeRevision()
+	return e.Refresher.ForceRefresh(
+		ctx, credential.ID, current,
+		e.inspectionLoadFunc(credential, routeRevision), e.persistFunc(credential.ID),
+	)
+}
+
+func (e *Executor) inspectionLoadFunc(expected storage.Credential, routeRevision uint64) auth.TokenLoadFunc {
+	return func(context.Context) (auth.TokenSet, error) {
+		if e.Store == nil {
+			return auth.TokenSet{}, fmt.Errorf("proxy: store not configured")
+		}
+		current, err := e.Store.GetCredential(expected.ID)
+		if err != nil {
+			return auth.TokenSet{}, err
+		}
+		if e.routeRevision() != routeRevision || !inspectionCredentialGuardMatches(expected, current) {
+			return auth.TokenSet{}, auth.ErrRefreshInvalidated
+		}
+		return auth.TokenSet{
+			AccessToken: current.AccessToken, RefreshToken: current.RefreshToken,
+			ExpiresAt: current.ExpiresAt, TokenType: "Bearer",
+		}, nil
+	}
+}
+
+func (e *Executor) upstreamFor(credential storage.Credential) (Upstream, error) {
+	if e == nil {
+		return nil, fmt.Errorf("proxy: executor not configured")
+	}
+	if e.UpstreamFor != nil {
+		client, err := e.UpstreamFor(credential)
+		if err != nil {
+			return nil, fmt.Errorf("proxy: resolve upstream client: %w", err)
+		}
+		if client == nil {
+			return nil, fmt.Errorf("proxy: resolved nil upstream client")
+		}
+		return client, nil
+	}
+	if e.Upstream == nil {
+		return nil, fmt.Errorf("proxy: upstream not configured")
+	}
+	return e.Upstream, nil
+}
+
+func (e *Executor) persistFunc(credID string) auth.TokenPersistFunc {
+	return func(ctx context.Context, previous, next auth.TokenSet) error {
+		if e.Store == nil {
+			return fmt.Errorf("proxy: store not configured")
+		}
+		// Atomic compare-and-patch: a refresh may outlive an admin import. Only
+		// commit when the refresh token actually sent to OAuth is still current,
+		// otherwise the older flight would overwrite newer imported credentials.
+		_, err := e.Store.PatchCredential(credID, func(c *storage.Credential) error {
+			if strings.TrimSpace(c.RefreshToken) != strings.TrimSpace(previous.RefreshToken) {
+				return auth.ErrRefreshInvalidated
+			}
+			c.AccessToken = next.AccessToken
+			if strings.TrimSpace(next.RefreshToken) != "" {
+				c.RefreshToken = next.RefreshToken
+			}
+			if !next.ExpiresAt.IsZero() {
+				c.ExpiresAt = next.ExpiresAt
+			}
+			return nil
+		})
+		return err
+	}
+}
+
+func (e *Executor) loadFunc(credID string) auth.TokenLoadFunc {
+	return func(context.Context) (auth.TokenSet, error) {
+		if e.Store == nil {
+			return auth.TokenSet{}, fmt.Errorf("proxy: store not configured")
+		}
+		credential, err := e.Store.GetCredential(credID)
+		if err != nil {
+			return auth.TokenSet{}, err
+		}
+		return auth.TokenSet{
+			AccessToken:  credential.AccessToken,
+			RefreshToken: credential.RefreshToken,
+			ExpiresAt:    credential.ExpiresAt,
+			TokenType:    "Bearer",
+		}, nil
+	}
+}
+
+func (e *Executor) routeRevision() uint64 {
+	if e != nil && e.RouteRevision != nil {
+		return e.RouteRevision()
+	}
+	return 0
+}
+
+func tokenMatchesCredential(tokens auth.TokenSet, credential storage.Credential) bool {
+	return strings.TrimSpace(tokens.AccessToken) == strings.TrimSpace(credential.AccessToken) &&
+		strings.TrimSpace(tokens.RefreshToken) == strings.TrimSpace(credential.RefreshToken)
+}
+
+func inspectionCredentialUsable(credential storage.Credential) bool {
+	return !credential.ManualDisabled &&
+		(credential.Enabled || credential.LifecycleState == storage.CredentialStateQuarantined)
+}
+
+func inspectionCredentialGuardMatches(expected, current storage.Credential) bool {
+	return inspectionCredentialUsable(current) &&
+		expected.ID == current.ID &&
+		expected.Enabled == current.Enabled &&
+		expected.ManualDisabled == current.ManualDisabled &&
+		expected.LifecycleState == current.LifecycleState &&
+		strings.TrimSpace(expected.AccessToken) == strings.TrimSpace(current.AccessToken) &&
+		strings.TrimSpace(expected.RefreshToken) == strings.TrimSpace(current.RefreshToken) &&
+		strings.TrimSpace(expected.ProxyMode) == strings.TrimSpace(current.ProxyMode) &&
+		strings.TrimSpace(expected.ProxyURL) == strings.TrimSpace(current.ProxyURL) &&
+		strings.TrimSpace(expected.OIDCIssuer) == strings.TrimSpace(current.OIDCIssuer) &&
+		strings.TrimSpace(expected.OIDCClientID) == strings.TrimSpace(current.OIDCClientID)
+}
+
+func shouldMarkDiscoveryFailure(status int) bool {
+	switch status {
+	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden,
+		http.StatusProxyAuthRequired, http.StatusTooManyRequests:
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *Executor) touchLastUsed(cred storage.Credential) error {
+	if e.Store == nil || cred.ID == "" {
+		return nil
+	}
+	now := e.now().UTC().Truncate(time.Second)
+	e.usageMu.Lock()
+	if e.lastUsed == nil {
+		e.lastUsed = make(map[string]time.Time)
+	}
+	previous := e.lastUsed[cred.ID]
+	if cred.LastUsedAt != nil && cred.LastUsedAt.After(previous) {
+		previous = *cred.LastUsedAt
+	}
+	if !previous.IsZero() && (now.Before(previous) || now.Sub(previous) < 30*time.Second) {
+		e.usageMu.Unlock()
+		return nil
+	}
+	e.lastUsed[cred.ID] = now
+	e.usageMu.Unlock()
+	// Only mutate LastUsedAt under the store lock so concurrent token rotates cannot be clobbered.
+	_, err := e.Store.PatchCredential(cred.ID, func(c *storage.Credential) error {
+		c.LastUsedAt = &now
+		return nil
+	})
+	if err != nil {
+		e.usageMu.Lock()
+		if e.lastUsed[cred.ID].Equal(now) {
+			delete(e.lastUsed, cred.ID)
+		}
+		e.usageMu.Unlock()
+	}
+	return err
+}
+
+func (e *Executor) now() time.Time {
+	if e != nil && e.Now != nil {
+		return e.Now()
+	}
+	return time.Now()
+}
+
+func (e *Executor) log(ctx context.Context, level slog.Level, message string, args ...any) {
+	if e == nil || e.Logger == nil {
+		return
+	}
+	if e.RequestID != nil {
+		if requestID := e.RequestID(ctx); requestID != "" {
+			args = append([]any{"request_id", requestID}, args...)
+		}
+	}
+	e.Logger.Log(ctx, level, message, args...)
+}
+
+func isRetryableStatus(code int) bool {
+	switch code {
+	case http.StatusPaymentRequired, http.StatusTooManyRequests, http.StatusForbidden:
+		return true
+	default:
+		return code >= 500 && code <= 599
+	}
+}
+
+// parseRetryAfter parses a Retry-After header (seconds or HTTP-date). Zero if unknown.
+func parseRetryAfter(v string) time.Duration {
+	return parseRetryAfterAt(v, time.Now())
+}
+
+func parseRetryAfterAt(v string, now time.Time) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	if sec, err := strconv.Atoi(v); err == nil {
+		if sec < 0 {
+			return 0
+		}
+		return time.Duration(sec) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		d := t.Sub(now)
+		if d < 0 {
+			return 0
+		}
+		return d
+	}
+	return 0
+}
+
+func newIdempotencyKey() string {
+	var random [16]byte
+	if _, err := rand.Read(random[:]); err == nil {
+		return "grokbuild-" + hex.EncodeToString(random[:])
+	}
+	return fmt.Sprintf("grokbuild-%d", time.Now().UnixNano())
+}
+
+func idempotencyHeaders(key string) http.Header {
+	headers := make(http.Header)
+	headers.Set("Idempotency-Key", key)
+	headers.Set("X-Idempotency-Key", key)
+	return headers
+}
+
+func bufferErrorResponse(resp *http.Response) *http.Response {
+	if resp == nil {
+		return nil
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	_ = resp.Body.Close()
+	clone := new(http.Response)
+	*clone = *resp
+	clone.Header = resp.Header.Clone()
+	clone.Body = io.NopCloser(strings.NewReader(string(raw)))
+	clone.ContentLength = int64(len(raw))
+	return clone
+}
+
+// DrainAndClose is a helper for callers that abandon a response.
+func DrainAndClose(resp *http.Response) {
+	if resp == nil || resp.Body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	_ = resp.Body.Close()
+}
